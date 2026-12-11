@@ -151,6 +151,20 @@ async function run() {
   assert.equal(Object.hasOwn(settings, 'autoRepair'), false);
   console.log('Direct update relaunched at the new version, retaining baseline and tray monitoring.');
 
+  const { execFileSync } = require('node:child_process');
+  const { writeFileSync, existsSync } = require('node:fs');
+  const { dirname, join } = require('node:path');
+  const currentZone = () => execFileSync('tzutil.exe', ['/g'], { encoding: 'utf8' }).trim();
+  const originalZone = currentZone();
+  const restoreFile = join(dirname(baselinePath), 'timezone-restore.json');
+  execFileSync('tzutil.exe', ['/s', 'Eastern Standard Time']);
+  writeFileSync(restoreFile, JSON.stringify({
+    original: { id: 'China Standard Time', daylight_disabled: false },
+    applied: { id: 'Eastern Standard Time', daylight_disabled: false },
+    planned: null,
+    saw_claude: true,
+  }));
+
   await updated.evaluate(() => showRuntimeRisk({ risks: ['出口一致性'] }));
   const riskDialog = updated.locator('#runtime-risk-dialog');
   await riskDialog.waitFor();
@@ -184,6 +198,15 @@ async function run() {
   } finally {
     if (closableClaude.exitCode === null) closableClaude.kill();
   }
+  await new Promise(resolve => setTimeout(resolve, 6500));
+  assert.equal(currentZone(), 'Eastern Standard Time', 'Claude exit must preserve the calibrated timezone');
+  assert.equal(existsSync(restoreFile), true, 'Claude exit must retain the old timezone backup');
+  await updated.locator('#keep-timezone').click();
+  await updated.waitForFunction(() => document.querySelector('#keep-timezone').hidden);
+  assert.equal(currentZone(), 'Eastern Standard Time');
+  assert.equal(existsSync(restoreFile), false);
+  execFileSync('tzutil.exe', ['/s', originalZone]);
+  console.log('Claude fixture exited and the installed application kept US Eastern time until an explicit choice.');
   console.log('Runtime risk changes offered both choices and closed a confirmed Claude fixture.');
 
   await verifySupportFlow(updated);

@@ -15,6 +15,7 @@ pub struct Network {
     address: Url,
     secret: String,
     clash_mi: bool,
+    configured_controller: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -73,6 +74,7 @@ impl Network {
             control,
             address: controller_address(&verge.controller, if clash_mi { 9090 } else { 9097 })
                 .ok_or("检查器只连接本机回环地址上的代理控制器")?,
+            configured_controller: !verge.controller.trim().is_empty(),
             secret: verge.secret,
             clash_mi,
         })
@@ -80,6 +82,10 @@ impl Network {
 
     pub fn is_clash_mi(&self) -> bool {
         self.clash_mi
+    }
+
+    pub fn can_edit_controller(&self) -> bool {
+        self.configured_controller
     }
 
     fn endpoint(&self, segments: &[&str]) -> Url {
@@ -117,8 +123,12 @@ impl Network {
         self.get(&["proxies", name])
     }
 
-    pub fn select(&self, config: &Config, group: &str, node: &str) -> bool {
-        crate::machine::require_claude_stopped(config).is_ok()
+    pub fn select(&self, config: &Config, group: &str, before: &str, node: &str) -> bool {
+        self.can_edit_controller()
+            && self.group(group).is_some_and(|group| {
+                group.now == before && group.all.iter().any(|candidate| candidate == node)
+            })
+            && crate::machine::require_claude_stopped(config).is_ok()
             && self
                 .send(
                     reqwest::Method::PUT,
@@ -134,7 +144,9 @@ impl Network {
     }
 
     pub fn enable_tun(&self, config: &Config) -> bool {
-        crate::machine::require_claude_stopped(config).is_ok()
+        self.can_edit_controller()
+            && self.tun() == Some(false)
+            && crate::machine::require_claude_stopped(config).is_ok()
             && self
                 .send(
                     reqwest::Method::PATCH,
@@ -143,56 +155,6 @@ impl Network {
                 )
                 .is_some()
             && self.tun() == Some(true)
-    }
-
-    pub fn configure_clash_mi(&self, config: &Config) -> bool {
-        if !self.clash_mi || crate::machine::require_claude_stopped(config).is_err() {
-            return false;
-        }
-        if let Some(group) = self.group("GLOBAL") {
-            if is_non_proxy_selection(&group.now) {
-                if let Some(candidate) = group.all.iter().find(|node| !is_non_proxy_selection(node))
-                {
-                    let _ = self.select(config, "GLOBAL", candidate);
-                }
-            }
-        }
-        let changed = self
-            .send(
-                reqwest::Method::PATCH,
-                &["configs"],
-                Some(serde_json::json!({
-                    "mode": "global",
-                    "ipv6": false,
-                    "tun": {"enable": true}
-                })),
-            )
-            .is_some();
-        let verified = self.get::<Value>(&["configs"]).is_some_and(|configs| {
-            configs["mode"].as_str() == Some("global")
-                && configs["ipv6"].as_bool() == Some(false)
-                && configs["tun"]["enable"].as_bool() == Some(true)
-        });
-        if changed && verified {
-            let _ = self.send(reqwest::Method::DELETE, &["connections"], None);
-        }
-        changed && verified
-    }
-
-    pub fn clash_mi_needs_safe_mode(&self) -> bool {
-        self.clash_mi
-            && self.get::<Value>(&["configs"]).is_some_and(|configs| {
-                configs["mode"].as_str() != Some("global")
-                    || configs["ipv6"].as_bool() != Some(false)
-                    || configs["tun"]["enable"].as_bool() != Some(true)
-            })
-    }
-
-    pub fn reset_connections(&self, config: &Config) -> bool {
-        crate::machine::require_claude_stopped(config).is_ok()
-            && self
-                .send(reqwest::Method::DELETE, &["connections"], None)
-                .is_some()
     }
 
     pub fn trace(&self, url: &str) -> Option<Trace> {
@@ -212,13 +174,6 @@ impl Network {
             limit,
         )
     }
-}
-
-fn is_non_proxy_selection(node: &str) -> bool {
-    matches!(
-        node.trim().to_ascii_uppercase().as_str(),
-        "" | "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
-    )
 }
 
 fn load_runtime_config(runtime: Option<&Path>, clash_mi: bool) -> Result<Verge, String> {

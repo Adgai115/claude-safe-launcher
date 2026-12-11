@@ -35,6 +35,7 @@ jobs:
           rustup component add --toolchain stable rustfmt
           cargo +stable fmt --all --check
           cargo +stable test --locked --no-default-features
+          cargo +stable test --locked --no-default-features verified_exit_calibrates_real_windows_time_zone_and_country -- --ignored --nocapture
           cargo +stable test --locked --features custom-protocol,signed-updates --bin claude-safe-launcher-rust
           cargo +stable build --locked --no-default-features --features verify-update-package --example verify-update
           node --check ui/panel.js

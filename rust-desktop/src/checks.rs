@@ -6,7 +6,7 @@ use crate::report::{Group, Level, Report};
 use crate::timezone;
 use crate::vpn;
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, ToSocketAddrs};
@@ -261,32 +261,12 @@ fn trace_group(config: &Config, exits: &Exits) -> Group {
     Group::new(4, EXIT, Level::Pass, detail).reason("exit_baseline_match")
 }
 
-fn learn_exit(config: &mut Config, exits: &Exits, replace: bool) -> bool {
-    let Some(trace) = exits.confirmed() else {
-        return false;
-    };
-    if !replace
-        && (config.expected_ip.is_some_and(|ip| ip != trace.ip)
-            || (!config.expected_loc.is_empty() && config.expected_loc != trace.country))
-    {
-        return false;
+fn remember_node(config: &mut Config, selected: Option<&str>) {
+    if config.expected_node.is_empty() {
+        if let Some(node) = selected.filter(|node| is_proxy_node(node)) {
+            config.expected_node = node.to_owned();
+        }
     }
-    let changed = config.expected_ip != Some(trace.ip) || config.expected_loc != trace.country;
-    config.expected_ip = Some(trace.ip);
-    config.expected_loc.clone_from(&trace.country);
-    changed
-}
-
-fn learn_node(config: &mut Config, selected: Option<&str>, replace: bool) -> bool {
-    if !replace && !config.expected_node.is_empty() {
-        return false;
-    }
-    let Some(node) = selected.filter(|node| is_proxy_node(node)) else {
-        return false;
-    };
-    let changed = config.expected_node != node;
-    config.expected_node = node.to_owned();
-    changed
 }
 
 fn windows_timezone(iana: &str) -> Option<&'static str> {
@@ -325,58 +305,24 @@ fn windows_timezone(iana: &str) -> Option<&'static str> {
     })
 }
 
-fn country_default_timezone(country: &str) -> Option<(&'static str, &'static str)> {
-    let iana = match country {
-        "US" => "America/Los_Angeles",
-        "CA" => "America/Toronto",
-        "BR" => "America/Sao_Paulo",
-        "GB" | "IE" => "Europe/London",
-        "PT" => "Europe/Lisbon",
-        "DE" => "Europe/Berlin",
-        "NL" => "Europe/Amsterdam",
-        "CH" => "Europe/Zurich",
-        "SE" => "Europe/Stockholm",
-        "AT" => "Europe/Vienna",
-        "IT" => "Europe/Rome",
-        "FR" => "Europe/Paris",
-        "BE" => "Europe/Brussels",
-        "ES" => "Europe/Madrid",
-        "PL" => "Europe/Warsaw",
-        "CZ" => "Europe/Prague",
-        "FI" => "Europe/Helsinki",
-        "JP" => "Asia/Tokyo",
-        "KR" => "Asia/Seoul",
-        "SG" => "Asia/Singapore",
-        "MY" => "Asia/Kuala_Lumpur",
-        "TW" => "Asia/Taipei",
-        "TH" => "Asia/Bangkok",
-        "AE" => "Asia/Dubai",
-        "IN" => "Asia/Kolkata",
-        "AU" => "Australia/Sydney",
-        "NZ" => "Pacific/Auckland",
-        _ => return None,
-    };
-    Some((iana, windows_timezone(iana)?))
+fn exit_timezone(network: &Network, trace: &Trace) -> Option<(String, &'static str)> {
+    let url = format!("https://ipinfo.io/{}/json", trace.ip);
+    parse_exit_timezone(&network.body(&url, 16 * 1024)?, trace)
 }
 
-fn exit_timezone(network: &Network, trace: &Trace) -> Option<(String, &'static str)> {
+fn parse_exit_timezone(body: &str, trace: &Trace) -> Option<(String, &'static str)> {
     #[derive(Deserialize)]
     struct Location {
         ip: IpAddr,
         country: String,
         timezone: String,
     }
-    let url = format!("https://ipinfo.io/{}/json", trace.ip);
-    if let Some(result) = network
-        .body(&url, 16 * 1024)
-        .and_then(|body| serde_json::from_str::<Location>(&body).ok())
-        .filter(|result| result.ip == trace.ip && result.country == trace.country)
-    {
-        if let Some(windows) = windows_timezone(&result.timezone) {
-            return Some((result.timezone, windows));
-        }
+    let result = serde_json::from_str::<Location>(body).ok()?;
+    if result.ip != trace.ip || result.country != trace.country {
+        return None;
     }
-    country_default_timezone(&trace.country).map(|(iana, windows)| (iana.to_owned(), windows))
+    let windows = windows_timezone(&result.timezone)?;
+    Some((result.timezone, windows))
 }
 
 fn ip_risk(network: &Network, trace: Option<&Trace>) -> Group {
@@ -415,78 +361,6 @@ fn ip_risk_group(risk: Option<u64>) -> Group {
         level,
         format!("第三方风险分 {score}/100，{detail}"),
     )
-}
-
-fn repair_clash_mi_exit(folder: &Path, config: &mut Config, network: &Network) -> bool {
-    if !network.is_clash_mi() {
-        return false;
-    }
-    let Some((group_name, selected)) = probe_nodes(config, network).into_iter().next() else {
-        return false;
-    };
-    let Some(group) = network.group(&group_name) else {
-        return false;
-    };
-    let original = selected.unwrap_or(group.now);
-    let mut candidates = Vec::new();
-    if is_proxy_node(&original) {
-        candidates.push(original.clone());
-    }
-    for node in group.all {
-        if is_proxy_node(&node) && !candidates.contains(&node) {
-            candidates.push(node);
-        }
-        if candidates.len() >= 6 {
-            break;
-        }
-    }
-    for node in candidates {
-        if node != original {
-            if !network.select(config, &group_name, &node) {
-                continue;
-            }
-            let _ = network.reset_connections(config);
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        let exits = probe_exits(network);
-        let Some(trace) = exits.confirmed() else {
-            continue;
-        };
-        let (api, _) = api_reachable(network);
-        let region = observations::supported_region(network, folder, Some(&trace.country));
-        let risk = ip_risk(network, Some(trace));
-        let mut dns = dns(true);
-        confirm_tun_dns(&mut dns, network.tun() == Some(true));
-        if api.level != Level::Pass
-            || region.level != Level::Pass
-            || risk.level != Level::Pass
-            || !matches!(dns.level, Level::Pass | Level::Reference)
-        {
-            continue;
-        }
-        let mut changed = config.expected_node != node
-            || config.expected_ip != Some(trace.ip)
-            || config.expected_loc != trace.country
-            || config.vpn_interface.is_some();
-        config.expected_node = node;
-        config.expected_ip = Some(trace.ip);
-        config.expected_loc.clone_from(&trace.country);
-        config.vpn_interface = None;
-        if let Some((iana, windows)) = exit_timezone(network, trace) {
-            changed |= config.expected_tz_iana != iana || config.timezone != windows;
-            config.expected_tz_iana = iana;
-            config.timezone = windows.into();
-        }
-        return changed;
-    }
-    if network
-        .group(&group_name)
-        .is_some_and(|group| group.now != original)
-        && network.select(config, &group_name, &original)
-    {
-        let _ = network.reset_connections(config);
-    }
-    false
 }
 
 fn ip_protocol(front: Option<&Trace>, ipv6_probe: Ipv6Probe) -> Group {
@@ -783,54 +657,6 @@ fn claude_config_folder() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".claude")))
 }
 
-fn repair_custom_endpoints() -> bool {
-    const OFFICIAL: &str = "https://api.anthropic.com";
-    let mut changed = false;
-    if std::env::var("ANTHROPIC_BASE_URL")
-        .ok()
-        .as_deref()
-        .is_some_and(is_custom_endpoint)
-    {
-        std::env::set_var("ANTHROPIC_BASE_URL", OFFICIAL);
-        changed = true;
-    }
-    let Some(folder) = claude_config_folder() else {
-        return changed;
-    };
-    for name in ["settings.json", "settings.local.json", "config.json"] {
-        let path = folder.join(name);
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        if bytes.len() > 1024 * 1024 {
-            continue;
-        }
-        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-            continue;
-        };
-        let mut file_changed = false;
-        if value["ANTHROPIC_BASE_URL"]
-            .as_str()
-            .is_some_and(is_custom_endpoint)
-        {
-            value["ANTHROPIC_BASE_URL"] = OFFICIAL.into();
-            file_changed = true;
-        }
-        if value["env"]["ANTHROPIC_BASE_URL"]
-            .as_str()
-            .is_some_and(is_custom_endpoint)
-        {
-            value["env"]["ANTHROPIC_BASE_URL"] = OFFICIAL.into();
-            file_changed = true;
-        }
-        if file_changed && crate::config::write_json(&folder, name, &value).is_ok() {
-            changed = true;
-        }
-    }
-    changed
-}
-
 fn panel_timezone_matches(config: &Config, zone: &str) -> bool {
     if config.expected_tz_iana == zone {
         return true;
@@ -908,248 +734,211 @@ fn browser_info(
 struct Repairs {
     timezone: bool,
     timezone_error: Option<String>,
+    region: bool,
+    region_error: bool,
     nodes: bool,
     tun: bool,
-    endpoint: bool,
-}
-
-impl Repairs {
-    fn merge(&mut self, next: Self) {
-        self.timezone |= next.timezone;
-        self.nodes |= next.nodes;
-        self.tun |= next.tun;
-        self.endpoint |= next.endpoint;
-        if next.timezone_error.is_some() {
-            self.timezone_error = next.timezone_error;
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RepairChange {
-    check_id: u8,
-    label: String,
-    before: String,
-    after: String,
 }
 
 struct RepairPlan {
     config: Config,
-    changes: Vec<RepairChange>,
     tun: bool,
     nodes: Vec<(String, String)>,
-    timezone: bool,
-    baseline: bool,
+    network_verified: bool,
 }
 
-impl RepairPlan {
-    fn change(&mut self, check_id: u8, label: impl Into<String>, before: &str, after: &str) {
-        if before != after {
-            self.changes.push(RepairChange {
-                check_id,
-                label: label.into(),
-                before: before.to_owned(),
-                after: after.to_owned(),
-            });
-        }
-    }
-}
-
-fn require_repair_approval(
-    changes: &[RepairChange],
-    approved: Option<&[RepairChange]>,
-    automatic: bool,
-) -> Result<(), String> {
-    if automatic || approved == Some(changes) {
-        Ok(())
-    } else {
-        Err("修复方案已变化，请重新预览并确认".into())
-    }
-}
-
-fn prepare_repair(config: &Config, network: &Network, machine: &Machine) -> RepairPlan {
+fn prepare_repair(
+    folder: &Path,
+    config: &Config,
+    network: &Network,
+    machine: &Machine,
+) -> RepairPlan {
     let mut plan = RepairPlan {
         config: config.clone(),
-        changes: Vec::new(),
         tun: false,
         nodes: Vec::new(),
-        timezone: false,
-        baseline: false,
+        network_verified: false,
     };
     let clash = machine.proxy_running;
-    let migrate_clash_mi = clash && network.is_clash_mi() && config.vpn_interface.is_some();
-    if (clash && config.vpn_interface.is_some() && !migrate_clash_mi)
-        || (clash && !config.expected_node.is_empty() && !is_proxy_node(&config.expected_node))
+    let tun = clash.then(|| network.tun()).flatten();
+    let fallback_tun_route = clash && tun.is_none() && machine.tun_up == Some(true);
+    let use_controller = clash && !fallback_tun_route;
+    if (use_controller && (tun.is_none() || config.vpn_interface.is_some()))
+        || (!use_controller && !config.expected_node.is_empty())
     {
         return plan;
     }
-    let mut candidate = config.clone();
-    if migrate_clash_mi {
-        candidate.vpn_interface = None;
-    }
-    let tun = clash.then(|| network.tun()).flatten();
-    let fallback_tun_route = clash && tun.is_none() && machine.tun_up == Some(true);
-    if clash && tun.is_none() && !fallback_tun_route {
-        return plan;
-    }
-    if tun == Some(false) || network.clash_mi_needs_safe_mode() {
-        plan.tun = true;
-        if network.is_clash_mi() {
-            plan.change(
-                1,
-                "Clash Mi 安全路由",
-                "未完整启用",
-                "全局 + TUN + 关闭 IPv6",
-            );
-        } else {
-            plan.change(1, "Clash TUN", "关闭", "开启");
+    if use_controller && network.can_edit_controller() {
+        if tun == Some(false) {
+            plan.tun = true;
         }
-    }
-    if clash && !candidate.expected_node.is_empty() {
-        for (name, selected) in probe_nodes(config, network) {
-            if let Some(group) = network.group(&name) {
-                if group.now != candidate.expected_node
-                    && group.all.contains(&candidate.expected_node)
-                {
-                    plan.change(
-                        3,
-                        format!("策略组 {name}"),
-                        selected.as_deref().unwrap_or(&group.now),
-                        &candidate.expected_node,
-                    );
-                    plan.nodes.push((name, group.now));
+        if !config.expected_node.is_empty() && is_proxy_node(&config.expected_node) {
+            for name in config.groups() {
+                // GLOBAL can affect applications outside the configured Claude group.
+                if network.is_clash_mi() && name.eq_ignore_ascii_case("GLOBAL") {
+                    continue;
+                }
+                if let Some(group) = network.group(name) {
+                    if group.now != config.expected_node
+                        && group.all.contains(&config.expected_node)
+                    {
+                        plan.nodes.push((name.to_owned(), group.now));
+                    }
                 }
             }
         }
     }
-    // A network change can affect the observed exit. Establish missing baseline
-    // fields during the next preview, after the network is stable.
-    if !config.has_baseline() && (plan.tun || !plan.nodes.is_empty()) {
+    // Resolve routing before proposing a baseline or a system time zone.
+    if plan.tun || !plan.nodes.is_empty() {
         return plan;
     }
-    if !config.has_baseline() || !clash || migrate_clash_mi || fallback_tun_route {
-        let exits = probe_exits(network);
-        if !clash || fallback_tun_route {
-            let (_, api_peer) = api_reachable(network);
-            let (_, interface) = vpn::interface(exits.front_peer, api_peer);
-            let Some(interface) = interface else {
-                return plan;
-            };
-            if candidate
-                .vpn_interface
-                .as_ref()
-                .is_some_and(|saved| saved != &interface)
-            {
-                return plan;
-            }
-            candidate.expected_node.clear();
-            candidate.vpn_interface = Some(interface);
-        } else if candidate.expected_node.is_empty() {
-            let selected = probe_nodes(config, network).into_iter().next();
-            learn_node(
-                &mut candidate,
-                selected.as_ref().and_then(|(_, node)| node.as_deref()),
-                false,
-            );
-        }
-        learn_exit(&mut candidate, &exits, false);
-        if candidate.timezone.is_empty() || candidate.expected_tz_iana.is_empty() {
-            let matching_exit = exits.confirmed().filter(|trace| {
-                candidate.expected_ip == Some(trace.ip) && candidate.expected_loc == trace.country
-            });
-            if let Some((iana, windows)) =
-                matching_exit.and_then(|trace| exit_timezone(network, trace))
-            {
-                candidate.timezone = windows.into();
-                candidate.expected_tz_iana = iana;
-            }
-        }
-        if !candidate.has_baseline() {
+    let exits = probe_exits(network);
+    let Some(trace) = verified_baseline_exit(config, &exits) else {
+        return plan;
+    };
+    let (api, api_peer) = api_reachable(network);
+    if api.level != Level::Pass {
+        return plan;
+    }
+    let mut candidate = config.clone();
+    if use_controller {
+        let nodes = probe_nodes(config, network);
+        if machine.tun_up != Some(true) || tun != Some(true) || nodes.is_empty() {
             return plan;
         }
-        plan.change(
-            3,
-            "基准节点",
-            &config.expected_node,
-            &candidate.expected_node,
+        remember_node(
+            &mut candidate,
+            nodes.first().and_then(|(_, node)| node.as_deref()),
         );
-        plan.change(
-            3,
-            "VPN 接口基准",
-            config.vpn_interface.as_deref().unwrap_or(""),
-            candidate.vpn_interface.as_deref().unwrap_or(""),
-        );
-        let exit = |config: &Config| {
-            config
-                .expected_ip
-                .map_or_else(String::new, |ip| format!("{} · {ip}", config.expected_loc))
+        if nodes_group(&candidate, &nodes).level != Level::Pass {
+            return plan;
+        }
+    } else {
+        let (_, interface) = vpn::interface(exits.front_peer, api_peer);
+        let Some(interface) = interface else {
+            return plan;
         };
-        plan.change(4, "出口基准", &exit(config), &exit(&candidate));
-        plan.change(2, "时区基准", &config.timezone, &candidate.timezone);
-        plan.baseline = config.expected_node != candidate.expected_node
-            || config.vpn_interface != candidate.vpn_interface
-            || config.expected_ip != candidate.expected_ip
-            || config.expected_loc != candidate.expected_loc
-            || config.timezone != candidate.timezone;
+        if candidate
+            .vpn_interface
+            .as_ref()
+            .is_some_and(|saved| saved != &interface)
+        {
+            return plan;
+        }
+        candidate.vpn_interface = Some(interface);
     }
-    if let Some(current) = machine.timezone.as_deref() {
-        if !candidate.timezone.is_empty() && current != candidate.timezone {
-            plan.timezone = true;
-            plan.change(2, "Windows 时区", current, &candidate.timezone);
+    let (supported, risk, timezone) = std::thread::scope(|scope| {
+        let supported =
+            scope.spawn(|| observations::supported_region(network, folder, Some(&trace.country)));
+        let risk = scope.spawn(|| ip_risk(network, Some(trace)));
+        let timezone = exit_timezone(network, trace);
+        (
+            supported.join().expect("region check"),
+            risk.join().expect("IP risk check"),
+            timezone,
+        )
+    });
+    if supported.level != Level::Pass || risk.level != Level::Pass {
+        return plan;
+    }
+    let Some((iana, windows)) = timezone else {
+        return plan;
+    };
+    let rechecked_exits = probe_exits(network);
+    if verified_baseline_exit(config, &rechecked_exits) != Some(trace) {
+        return plan;
+    }
+    if use_controller {
+        if network.tun() != Some(true)
+            || nodes_group(&candidate, &probe_nodes(config, network)).level != Level::Pass
+        {
+            return plan;
+        }
+    } else {
+        let (_, final_api_peer) = api_reachable(network);
+        let (_, interface) = vpn::interface(rechecked_exits.front_peer, final_api_peer);
+        if interface.is_none() || interface != candidate.vpn_interface {
+            return plan;
         }
     }
+    candidate.expected_ip = Some(trace.ip);
+    candidate.expected_loc.clone_from(&trace.country);
+    candidate.timezone = windows.into();
+    candidate.expected_tz_iana = iana;
     plan.config = candidate;
+    plan.network_verified = true;
     plan
 }
 
-pub fn preview_repair(folder: &Path) -> Result<Vec<RepairChange>, String> {
-    let config = Config::load(folder)?;
-    machine::require_claude_stopped(&config)?;
-    let machine = Machine::inspect(&config);
-    let runtime = machine.proxy_running.then(machine::proxy_runtime).flatten();
-    let network = Network::new(runtime.as_deref())?;
-    Ok(prepare_repair(&config, &network, &machine).changes)
+fn verified_baseline_exit<'a>(config: &Config, exits: &'a Exits) -> Option<&'a Trace> {
+    exits.confirmed().filter(|trace| {
+        is_public_ip(trace.ip)
+            && exits.api.is_some()
+            && exits.local.is_none_or(|ip| ip == trace.ip)
+            && config.expected_ip.is_none_or(|ip| ip == trace.ip)
+            && (config.expected_loc.is_empty() || config.expected_loc == trace.country)
+    })
 }
 
-fn apply_repair(folder: &Path, network: &Network, machine: &Machine, plan: &RepairPlan) -> Repairs {
-    let config = &plan.config;
-    let mut repairs = Repairs {
-        tun: plan.tun
-            && if network.is_clash_mi() {
-                network.configure_clash_mi(config)
-            } else {
-                network.tun() == Some(false) && network.enable_tun(config)
-            },
-        ..Repairs::default()
-    };
-    if plan.timezone && machine::current_timezone().map(|zone| zone.id) == machine.timezone {
-        repair_timezone(folder, config, machine, &mut repairs);
+fn system_region_result(
+    mut group: Group,
+    country: Option<&str>,
+    current: Option<&str>,
+    repairs: &Repairs,
+) -> Group {
+    if group.level != Level::Pass {
+        return group;
     }
-    for (name, before) in &plan.nodes {
-        if let Some(group) = network.group(name) {
-            if group.now == *before && group.all.contains(&config.expected_node) {
-                repairs.nodes |= network.select(config, name, &config.expected_node);
-            }
+    if repairs.region_error {
+        group
+            .detail
+            .push_str("\nWindows 国家或地区未能校准，请在系统设置核对");
+    } else if let Some(current) = current {
+        if Some(current) == country {
+            mark_fixed(&mut group, repairs.region);
+            group
+                .detail
+                .push_str(&format!("\nWindows 国家或地区与出口一致（{current}）"));
+        } else {
+            group
+                .detail
+                .push_str(&format!("\nWindows 国家或地区为 {current}，与出口不同"));
         }
     }
+    group
+}
+
+fn apply_network_repair(network: &Network, plan: &RepairPlan) -> Repairs {
+    let config = &plan.config;
+    let mut repairs = Repairs {
+        tun: plan.tun && network.enable_tun(config),
+        ..Repairs::default()
+    };
+    for (name, before) in &plan.nodes {
+        repairs.nodes |= network.select(config, name, before, &config.expected_node);
+    }
     if repairs.nodes || repairs.tun {
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(3));
     }
     repairs
 }
 
-fn repair_timezone(folder: &Path, config: &Config, machine: &Machine, repairs: &mut Repairs) {
-    if !config.timezone.is_empty()
-        && machine
-            .timezone
-            .as_deref()
-            .is_some_and(|zone| zone != config.timezone)
-    {
-        match timezone::apply(folder, config, &config.timezone) {
-            Ok(changed) => repairs.timezone |= changed,
+fn align_system_settings(
+    folder: &Path,
+    config: &Config,
+    zone: Option<&machine::Timezone>,
+    region: Option<&str>,
+    repairs: &mut Repairs,
+) {
+    if let Some(before) = zone.filter(|zone| zone.id != config.timezone) {
+        match timezone::apply(folder, config, before, &config.timezone) {
+            Ok(changed) => repairs.timezone = changed,
             Err(message) => repairs.timezone_error = Some(message),
         }
+    }
+    if let Some(before) = region.filter(|region| *region != config.expected_loc) {
+        repairs.region = machine::set_region(config, before, &config.expected_loc);
+        repairs.region_error = !repairs.region;
     }
 }
 
@@ -1187,17 +976,14 @@ pub struct Outcome {
 pub fn run(
     folder: &Path,
     action: Action,
-    approved_repairs: Option<&[RepairChange]>,
-    automatic: bool,
     webview_zone: &str,
     webview_webrtc: Option<&[IpAddr]>,
     mut progress: impl FnMut(&[Group]),
 ) -> Result<Outcome, String> {
     let mut config = Config::load(folder)?;
+    let requested_action = action;
     let action = action.when_running(machine::is_claude_running(&config))?;
-    if action == Action::Repair && automatic {
-        let _ = machine::start_clash_mi(&config);
-    }
+    let saved_config = config.clone();
     if config.claude_group.trim().is_empty()
         || (config.pin_main_group && config.main_group.trim().is_empty())
     {
@@ -1216,39 +1002,34 @@ pub fn run(
     }
     let runtime = clash.then(machine::proxy_runtime).flatten();
     let network = Network::new(runtime.as_deref())?;
-    let endpoint_changed = action == Action::Repair && automatic && repair_custom_endpoints();
-    let mut baseline_changed = false;
-    let mut repairs = if action == Action::Repair {
-        let plan = prepare_repair(&config, &network, &machine);
-        require_repair_approval(&plan.changes, approved_repairs, automatic)?;
+    let repairs = if action == Action::Repair {
+        let initial_zone = machine::current_timezone();
+        let initial_region = machine::current_region();
+        let mut plan = prepare_repair(folder, &config, &network, &machine);
         machine::require_claude_stopped(&config)?;
-        let mut changes = apply_repair(folder, &network, &machine, &plan);
-        baseline_changed = plan.baseline;
-        config = plan.config;
-        machine = Machine::inspect(&config);
-        if automatic && (changes.tun || changes.nodes) {
-            let follow_up = prepare_repair(&config, &network, &machine);
-            let follow_up_changes = apply_repair(folder, &network, &machine, &follow_up);
-            baseline_changed |= follow_up.baseline;
-            config = follow_up.config;
-            changes.merge(follow_up_changes);
-            machine = Machine::inspect(&config);
+        if Config::load(folder)? != saved_config {
+            return Err("检查期间环境基准已被修改，请重新检查".into());
         }
+        let mut changes = apply_network_repair(&network, &plan);
+        if changes.tun || changes.nodes {
+            machine = Machine::inspect(&config);
+            plan = prepare_repair(folder, &config, &network, &machine);
+        }
+        if plan.network_verified {
+            align_system_settings(
+                folder,
+                &plan.config,
+                initial_zone.as_ref(),
+                initial_region.as_deref(),
+                &mut changes,
+            );
+            config = plan.config;
+        }
+        machine = Machine::inspect(&config);
         changes
     } else {
         Repairs::default()
     };
-    repairs.endpoint |= endpoint_changed;
-    if action == Action::Repair && automatic && repair_clash_mi_exit(folder, &mut config, &network)
-    {
-        baseline_changed = true;
-        machine = Machine::inspect(&config);
-        let follow_up = prepare_repair(&config, &network, &machine);
-        let follow_up_changes = apply_repair(folder, &network, &machine, &follow_up);
-        config = follow_up.config;
-        repairs.merge(follow_up_changes);
-        machine = Machine::inspect(&config);
-    }
     let ((tun_enabled, tun_ms), (nodes, nodes_ms), (exits, exit_ms), api_peer, mut groups) =
         std::thread::scope(|scope| {
             let tun = scope.spawn(|| timed(|| clash.then(|| network.tun()).flatten()));
@@ -1307,16 +1088,24 @@ pub fn run(
         }
         if use_clash_controller {
             config.vpn_interface = None;
-            learn_node(
+            config.expected_node.clear();
+            remember_node(
                 &mut config,
                 nodes.first().and_then(|(_, node)| node.as_deref()),
-                true,
             );
         } else if let Some(id) = &interface {
             config.expected_node.clear();
             config.vpn_interface = Some(id.clone());
+        } else {
+            config.expected_node.clear();
+            config.vpn_interface = None;
         }
-        learn_exit(&mut config, &exits, true);
+        config.expected_ip = None;
+        config.expected_loc.clear();
+        if let Some(trace) = verified_baseline_exit(&Config::default(), &exits) {
+            config.expected_ip = Some(trace.ip);
+            config.expected_loc.clone_from(&trace.country);
+        }
         config.expected_tz_iana = webview_zone.to_owned();
     }
 
@@ -1332,7 +1121,7 @@ pub fn run(
     exit.elapsed_ms += exit_ms;
     mark_fixed(&mut tun, repairs.tun);
     mark_fixed(&mut zone, repairs.timezone);
-    if let Some(error) = repairs.timezone_error {
+    if let Some(error) = &repairs.timezone_error {
         zone = Group::new(2, ZONE, Level::Unknown, format!("{}\n{error}", zone.detail)).gate();
     }
     mark_fixed(&mut node, repairs.nodes);
@@ -1349,10 +1138,12 @@ pub fn run(
     let mut groups = std::thread::scope(|scope| {
         let policy = scope.spawn(|| {
             measure(|| {
-                observations::supported_region(
-                    &network,
-                    folder,
-                    exits.front.as_ref().map(|trace| trace.country.as_str()),
+                let country = exits.front.as_ref().map(|trace| trace.country.as_str());
+                system_region_result(
+                    observations::supported_region(&network, folder, country),
+                    country,
+                    machine::current_region().as_deref(),
+                    &repairs,
                 )
             })
         });
@@ -1393,33 +1184,38 @@ pub fn run(
             &mut progress,
         )
     });
-    if repairs.endpoint {
-        if let Some(group) = groups.iter_mut().find(|group| group.id == 10) {
-            group.mark_fixed();
-        }
-    }
     let report = Report::new(&groups);
-    let baseline_confirmed = report.complete && !report.launch_blocked && config.has_baseline();
+    let baseline_confirmed = report.complete
+        && !report.launch_blocked
+        && config.has_baseline()
+        && groups
+            .iter()
+            .any(|group| group.id == 12 && matches!(group.level, Level::Pass | Level::Fixed));
     let mut launched = false;
+    let candidate_unverified = config != saved_config && !baseline_confirmed;
     let running = machine::is_claude_running(&config);
     let action = action.when_running(running)?;
-    let mut message = match action {
+    let message = match action {
         Action::Check if running => "Claude 正在运行，已完成只读检查".into(),
         Action::Check => "已完成只读检查".into(),
         Action::Learn if baseline_confirmed => {
             machine::require_claude_stopped(&config)?;
-            config.save(folder)?;
+            config.save_if_unchanged(folder, &saved_config)?;
             "已保存 Rust 版的独立环境基准".into()
         }
-        Action::Learn => {
-            "环境证据不足或存在阻断，基准未保存。结果中的一致性按本次候选基准核对".into()
-        }
-        Action::Repair if baseline_changed && baseline_confirmed => {
+        Action::Learn => "环境证据不足或存在阻断，已保留现有基准".into(),
+        Action::Repair if config != saved_config && baseline_confirmed => {
             machine::require_claude_stopped(&config)?;
-            config.save(folder)?;
+            config.save_if_unchanged(folder, &saved_config)?;
             "检查并修复完成，已自动保存核实后的基准".into()
         }
-        Action::Repair if !report.launch_blocked => "已完成修复复查".into(),
+        Action::Repair if candidate_unverified => {
+            "环境证据不足或存在阻断，基准未保存，请重新检查".into()
+        }
+        Action::Repair if report.can_launch() && repairs.region_error => {
+            "已完成复查，Windows 国家或地区未能校准".into()
+        }
+        Action::Repair if report.can_launch() => "已完成修复复查".into(),
         Action::Repair => "复查仍有阻断项，请查看明细".into(),
         Action::Launch if !report.can_launch() => "启动前复核未达到 100 分".into(),
         Action::Launch => match machine::launch_claude(&config) {
@@ -1430,6 +1226,30 @@ pub fn run(
             Err(message) => message,
         },
     };
+    if candidate_unverified {
+        groups = groups
+            .into_iter()
+            .map(|group| match group.id {
+                2 if group.level != Level::Unknown => {
+                    zone_group(&saved_config, machine.timezone.as_deref())
+                }
+                3 if use_clash_controller => nodes_group(&saved_config, &nodes),
+                3 => vpn::baseline(&saved_config, interface.as_deref()),
+                4 => trace_group(&saved_config, &exits),
+                11 => browser_info(
+                    &saved_config,
+                    effective_panel_timezone(
+                        &saved_config,
+                        machine.timezone.as_deref(),
+                        webview_zone,
+                    ),
+                    webview_webrtc,
+                    exits.front.as_ref(),
+                ),
+                _ => group,
+            })
+            .collect();
+    }
     if launched {
         if let Some(group) = groups
             .iter_mut()
@@ -1439,13 +1259,11 @@ pub fn run(
         }
     }
     let claude_running = launched || running;
-    if claude_running && timezone::pending(folder) {
-        if let Err(error) = timezone::note_client_running(folder) {
-            message.push_str(&format!(" · {error}"));
-        }
-    }
     Ok(Outcome {
-        action: if action == Action::Check && (repairs.timezone || repairs.nodes || repairs.tun) {
+        action: if requested_action == Action::Repair
+            && action == Action::Check
+            && (repairs.timezone || repairs.nodes || repairs.tun || repairs.region)
+        {
             Action::Repair
         } else {
             action
@@ -1462,18 +1280,114 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repair_requires_the_exact_current_plan_or_automatic_action() {
-        let change = |before: &str| RepairChange {
-            check_id: 2,
-            label: "Windows 时区".into(),
-            before: before.into(),
-            after: "Eastern Standard Time".into(),
+    fn system_calibration_requires_matching_live_exits_and_preserves_the_saved_exit() {
+        let trace = Trace {
+            ip: "8.8.8.8".parse().unwrap(),
+            country: "US".into(),
         };
-        let current = [change("UTC")];
-        let previous = [change("Pacific Standard Time")];
-        assert!(require_repair_approval(&current, Some(&current), false).is_ok());
-        assert!(require_repair_approval(&current, Some(&previous), false).is_err());
-        assert!(require_repair_approval(&current, None, true).is_ok());
+        let config = Config {
+            expected_ip: Some(trace.ip),
+            expected_loc: trace.country.clone(),
+            ..Config::default()
+        };
+        let mut exits = Exits {
+            front: Some(trace.clone()),
+            api: None,
+            local: None,
+            front_peer: None,
+        };
+        assert!(verified_baseline_exit(&config, &exits).is_none());
+        exits.api = Some(trace.clone());
+        assert_eq!(verified_baseline_exit(&config, &exits), Some(&trace));
+        exits.local = Some("8.8.4.4".parse().unwrap());
+        assert!(verified_baseline_exit(&config, &exits).is_none());
+        exits.local = None;
+        exits.front.as_mut().unwrap().ip = "8.8.4.4".parse().unwrap();
+        assert!(verified_baseline_exit(&Config::default(), &exits).is_none());
+        exits.api.clone_from(&exits.front);
+        assert!(verified_baseline_exit(&config, &exits).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "writes Windows time zone and user location on a disposable CI runner"]
+    fn verified_exit_calibrates_real_windows_time_zone_and_country() {
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        let trace = Trace {
+            ip: "8.8.4.4".parse().unwrap(),
+            country: "US".into(),
+        };
+        let exits = Exits {
+            front: Some(trace.clone()),
+            api: Some(trace),
+            local: Some("8.8.4.4".parse().unwrap()),
+            front_peer: None,
+        };
+        let exit = verified_baseline_exit(&config, &exits).unwrap();
+        let (iana, windows) = parse_exit_timezone(
+            r#"{"ip":"8.8.4.4","country":"US","timezone":"America/New_York"}"#,
+            exit,
+        )
+        .unwrap();
+        assert!(parse_exit_timezone(
+            r#"{"ip":"8.8.8.8","country":"US","timezone":"America/Los_Angeles"}"#,
+            exit,
+        )
+        .is_none());
+        config.expected_ip = Some(exit.ip);
+        config.expected_loc.clone_from(&exit.country);
+        config.timezone = windows.into();
+        config.expected_tz_iana = iana;
+        let initial_zone = machine::current_timezone().unwrap();
+        let initial_region = machine::current_region().unwrap();
+        assert!(machine::set_timezone(&config, "China Standard Time"));
+        if initial_region != "CN" {
+            assert!(machine::set_region(&config, &initial_region, "CN"));
+        }
+        let before = machine::current_timezone().unwrap();
+        let started = std::time::Instant::now();
+        let utc = Utc::now();
+        let mut repairs = Repairs::default();
+        align_system_settings(dir.path(), &config, Some(&before), Some("CN"), &mut repairs);
+        let clock_delta = (Utc::now() - utc).num_milliseconds();
+        let elapsed = started.elapsed().as_millis() as i64;
+        assert!(repairs.timezone, "{:?}", repairs.timezone_error);
+        assert!(repairs.region);
+        assert_eq!(
+            machine::current_timezone().unwrap().id,
+            "Eastern Standard Time"
+        );
+        assert_eq!(machine::current_region().as_deref(), Some("US"));
+        assert!((clock_delta - elapsed).abs() < 2_000);
+        assert!(timezone::pending(dir.path()));
+        assert!(machine::set_timezone(&config, &initial_zone.id));
+        if initial_region != "US" {
+            assert!(machine::set_region(&config, "US", &initial_region));
+        }
+        println!("Windows changed CN/UTC+8 to US/Eastern Standard Time using the verified exit fixture. UTC remained stable.");
+    }
+
+    #[test]
+    fn windows_region_status_never_changes_the_result_of_the_official_region_check() {
+        let repaired = Repairs {
+            region: true,
+            ..Repairs::default()
+        };
+        let supported = Group::new(12, "官方支持地区", Level::Pass, "支持");
+        let aligned = system_region_result(supported.clone(), Some("US"), Some("US"), &repaired);
+        assert_eq!(aligned.level, Level::Fixed);
+        let mismatch = system_region_result(supported, Some("US"), Some("CN"), &repaired);
+        assert_eq!(mismatch.level, Level::Pass);
+        assert!(mismatch.detail.contains("与出口不同"));
+        let unsupported = Group::new(12, "官方支持地区", Level::Failed, "不支持");
+        let blocked = system_region_result(unsupported, Some("CN"), Some("CN"), &repaired);
+        assert!(blocked.blocks_launch);
     }
 
     #[test]
@@ -1675,30 +1589,11 @@ mod tests {
     }
 
     #[test]
-    fn automatic_baseline_only_fills_missing_settings_using_verified_observations() {
-        let trace = Trace {
-            ip: "203.0.113.10".parse().unwrap(),
-            country: "US".into(),
-        };
-        let mut exits = Exits {
-            front: Some(trace.clone()),
-            api: None,
-            local: None,
-            front_peer: None,
-        };
+    fn keeps_an_existing_node_when_filling_a_missing_baseline() {
         let mut config = Config::default();
-        assert!(learn_node(&mut config, Some("fixture"), false));
-        assert!(learn_exit(&mut config, &exits, false));
-        assert!(!learn_node(&mut config, Some("different"), false));
-        exits.front.as_mut().unwrap().ip = "203.0.113.11".parse().unwrap();
-        assert!(!learn_exit(&mut config, &exits, false));
-        assert_eq!(config.expected_ip, Some(trace.ip));
-        exits.api = Some(trace);
-        assert!(!learn_exit(&mut Config::default(), &exits, false));
-        assert_eq!(
-            windows_timezone("America/New_York"),
-            Some("Eastern Standard Time")
-        );
+        remember_node(&mut config, Some("saved"));
+        remember_node(&mut config, Some("different"));
+        assert_eq!(config.expected_node, "saved");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::releases::{UpdateCheck, UpdateFailure, UpdateNext};
-use crate::{prepare_update_install, require_claude_stopped_for_update, Launcher};
+use crate::{require_claude_stopped_for_update, Launcher};
 use semver::Version;
 use serde_json::Value;
 use std::time::Duration;
@@ -137,7 +137,7 @@ pub async fn install(app: AppHandle, version: &str) -> Result<(), UpdateFailure>
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Launcher>();
         let _operation = state.begin()?;
-        prepare_update_install(&app, &state)?;
+        require_claude_stopped_for_update(&state)?;
         update.install(bytes).map_err(|_| {
             UpdateFailure::new(
                 "无法运行已验证的更新包。请从正式发布页下载安装包。",

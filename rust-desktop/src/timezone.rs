@@ -12,7 +12,6 @@ struct Change {
     original: Timezone,
     applied: Option<Timezone>,
     planned: Option<String>,
-    saw_claude: bool,
 }
 
 impl Change {
@@ -28,7 +27,6 @@ impl Change {
                 original: current,
                 applied: None,
                 planned: None,
-                saw_claude: false,
             });
         change.planned = Some(target.to_owned());
         change
@@ -53,26 +51,39 @@ pub fn pending(folder: &Path) -> bool {
     folder.join(JOURNAL).is_file()
 }
 
-pub(crate) fn apply(folder: &Path, config: &Config, target: &str) -> Result<bool, String> {
+pub(crate) fn apply(
+    folder: &Path,
+    config: &Config,
+    expected: &Timezone,
+    target: &str,
+) -> Result<bool, String> {
     machine::require_claude_stopped(config)?;
-    apply_with(folder, target, machine::current_timezone, |zone| {
-        machine::set_timezone(config, zone)
-    })
+    apply_with(
+        folder,
+        expected,
+        target,
+        machine::current_timezone,
+        |zone| machine::set_timezone(config, zone),
+    )
 }
 
 fn apply_with(
     folder: &Path,
+    expected: &Timezone,
     target: &str,
     read: impl Fn() -> Option<Timezone>,
     set: impl Fn(&str) -> bool,
 ) -> Result<bool, String> {
     let current = read().ok_or("无法读取原时区及夏令时设置")?;
+    if &current != expected {
+        return Err("检查期间 Windows 时区已变化，请重新检查".into());
+    }
     if current.id == target {
         return Ok(false);
     }
     let mut change = Change::next(load(folder)?, current, target);
     save(folder, &change)?;
-    if !set(target) {
+    if read().as_ref() != Some(expected) || !set(target) {
         return Err("时区更改未执行或未成功".into());
     }
     let applied = read()
@@ -91,44 +102,29 @@ pub enum Recovery {
     Preserved,
 }
 
-pub fn reconcile(folder: &Path, inactive_cleanup: bool) -> Result<Recovery, String> {
+pub fn reconcile(folder: &Path, restore: bool) -> Result<Recovery, String> {
     if !pending(folder) {
         return Ok(Recovery::None);
     }
     let config = Config::load(folder)?;
-    let running = machine::is_claude_running(&config);
-    reconcile_with(
-        folder,
-        running,
-        inactive_cleanup,
-        machine::current_timezone,
-        |zone| machine::set_timezone(&config, zone),
-    )
-}
-
-pub(crate) fn note_client_running(folder: &Path) -> Result<(), String> {
-    reconcile_with(folder, true, false, machine::current_timezone, |_| false).map(|_| ())
+    machine::require_claude_stopped(&config)?;
+    reconcile_with(folder, restore, machine::current_timezone, |zone| {
+        machine::set_timezone(&config, zone)
+    })
 }
 
 fn reconcile_with(
     folder: &Path,
-    running: bool,
-    inactive_cleanup: bool,
+    restore: bool,
     read: impl Fn() -> Option<Timezone>,
     set: impl Fn(&str) -> bool,
 ) -> Result<Recovery, String> {
-    let Some(mut change) = load(folder)? else {
+    let Some(change) = load(folder)? else {
         return Ok(Recovery::None);
     };
-    if running {
-        if !change.saw_claude {
-            change.saw_claude = true;
-            save(folder, &change)?;
-        }
-        return Ok(Recovery::None);
-    }
-    if !change.saw_claude && !inactive_cleanup {
-        return Ok(Recovery::None);
+    if !restore {
+        clear(folder)?;
+        return Ok(Recovery::Preserved);
     }
     let current = read().ok_or("无法读取当前时区以执行恢复")?;
     let outcome = if current == change.original {
@@ -139,15 +135,22 @@ fn reconcile_with(
         } else {
             change.original.id.clone()
         };
-        if !set(&argument) || read().as_ref() != Some(&change.original) {
+        if read().as_ref() != Some(&current)
+            || !set(&argument)
+            || read().as_ref() != Some(&change.original)
+        {
             return Err("恢复原时区失败，已保留恢复记录".into());
         }
         Recovery::Restored
     } else {
         Recovery::Preserved
     };
-    fs::remove_file(folder.join(JOURNAL)).map_err(|_| "无法清理时区恢复记录")?;
+    clear(folder)?;
     Ok(outcome)
+}
+
+fn clear(folder: &Path) -> Result<(), String> {
+    fs::remove_file(folder.join(JOURNAL)).map_err(|_| "无法清理时区恢复记录".into())
 }
 
 #[cfg(test)]
@@ -163,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn backs_up_before_change_and_restores_original_dst_after_exit() {
+    fn backs_up_before_change_and_restores_original_dst_on_request() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path();
         let original = zone("Pacific Standard Time", true);
@@ -176,22 +179,21 @@ mod tests {
             current.replace(zone(target, false));
             true
         };
-        assert!(apply_with(path, "Eastern Standard Time", read, apply_temporary).unwrap());
+        assert!(apply_with(
+            path,
+            &original,
+            "Eastern Standard Time",
+            read,
+            apply_temporary
+        )
+        .unwrap());
         let restore_original = |target: &str| {
             assert_eq!(target, "Pacific Standard Time_dstoff");
             current.replace(original.clone());
             true
         };
         assert_eq!(
-            reconcile_with(path, false, false, read, restore_original).unwrap(),
-            Recovery::None
-        );
-        assert_eq!(
-            reconcile_with(path, true, false, read, restore_original).unwrap(),
-            Recovery::None
-        );
-        assert_eq!(
-            reconcile_with(path, false, false, read, restore_original).unwrap(),
+            reconcile_with(path, true, read, restore_original).unwrap(),
             Recovery::Restored
         );
         assert_eq!(*current.borrow(), original);
@@ -203,21 +205,15 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path();
         let original = zone("Pacific Standard Time", false);
-        let current = RefCell::new(original);
+        let current = RefCell::new(original.clone());
         let read = || Some(current.borrow().clone());
-        apply_with(path, "Eastern Standard Time", read, |target| {
+        apply_with(path, &original, "Eastern Standard Time", read, |target| {
             current.replace(zone(target, false));
             true
         })
         .unwrap();
-        reconcile_with(path, true, false, read, |_| {
-            panic!("restored while Claude was active")
-        })
-        .unwrap();
         current.replace(zone("Central Standard Time", false));
-        let result = reconcile_with(path, false, false, read, |_| {
-            panic!("overwrote manual change")
-        });
+        let result = reconcile_with(path, true, read, |_| panic!("overwrote manual change"));
         assert_eq!(result.unwrap(), Recovery::Preserved);
         assert!(!pending(path));
     }
@@ -229,15 +225,17 @@ mod tests {
         let original = zone("Pacific Standard Time", false);
         let current = RefCell::new(original.clone());
         let read = || Some(current.borrow().clone());
-        assert!(apply_with(path, "Eastern Standard Time", read, |target| {
-            current.replace(zone(target, false));
-            false
-        })
-        .is_err());
-        assert!(reconcile_with(path, false, true, read, |_| false).is_err());
+        assert!(
+            apply_with(path, &original, "Eastern Standard Time", read, |target| {
+                current.replace(zone(target, false));
+                false
+            })
+            .is_err()
+        );
+        assert!(reconcile_with(path, true, read, |_| false).is_err());
         assert!(pending(path));
         assert_eq!(
-            reconcile_with(path, false, true, read, |target| {
+            reconcile_with(path, true, read, |target| {
                 assert_eq!(target, original.id);
                 current.replace(original.clone());
                 true
@@ -249,6 +247,47 @@ mod tests {
     }
 
     #[test]
+    fn keeping_the_current_timezone_clears_a_legacy_backup_without_writing_windows() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path();
+        fs::write(
+            path.join(JOURNAL),
+            r#"{
+            "original":{"id":"China Standard Time","daylight_disabled":false},
+            "applied":{"id":"Eastern Standard Time","daylight_disabled":false},
+            "planned":null,
+            "saw_claude":true
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reconcile_with(
+                path,
+                false,
+                || panic!("unneeded read"),
+                |_| panic!("unexpected write")
+            )
+            .unwrap(),
+            Recovery::Preserved
+        );
+        assert!(!pending(path));
+    }
+
+    #[test]
+    fn skips_a_repair_if_the_timezone_changed_after_planning() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(apply_with(
+            folder.path(),
+            &zone("China Standard Time", false),
+            "Eastern Standard Time",
+            || Some(zone("Pacific Standard Time", false)),
+            |_| panic!("overwrote a newer setting"),
+        )
+        .is_err());
+        assert!(!pending(folder.path()));
+    }
+
+    #[test]
     fn leaves_windows_alone_if_journal_cannot_be_written() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("not-a-directory");
@@ -256,6 +295,7 @@ mod tests {
         let setter_called = Cell::new(false);
         let result = apply_with(
             &path,
+            &zone("Pacific Standard Time", false),
             "Eastern Standard Time",
             || Some(zone("Pacific Standard Time", false)),
             |_| {

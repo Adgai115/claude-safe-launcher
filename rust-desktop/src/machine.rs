@@ -433,6 +433,38 @@ pub(crate) fn set_timezone(config: &Config, zone: &str) -> bool {
     changed
 }
 
+#[cfg(windows)]
+pub(crate) fn current_region() -> Option<String> {
+    use windows_sys::Win32::Globalization::GetUserDefaultGeoName;
+    let mut buffer = [0u16; 16];
+    let len = unsafe { GetUserDefaultGeoName(buffer.as_mut_ptr(), buffer.len() as i32) };
+    (len > 1).then(|| utf16_field(&buffer))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn current_region() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn set_region(config: &Config, expected: &str, target: &str) -> bool {
+    use windows_sys::Win32::Globalization::SetUserGeoName;
+    if !crate::net::is_country_code(target)
+        || require_claude_stopped(config).is_err()
+        || current_region().as_deref() != Some(expected)
+    {
+        return false;
+    }
+    let name: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let success = unsafe { SetUserGeoName(name.as_ptr()) } != 0;
+    success && current_region().as_deref() == Some(target)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_region(_config: &Config, _expected: &str, _target: &str) -> bool {
+    false
+}
+
 const CLASH_MI_CORE_FILES: &[&str] = &[
     "service_core_patch_final.json",
     "service.json",
@@ -586,125 +618,6 @@ pub fn proxy_runtime() -> Option<PathBuf> {
         .join("io.github.clash-verge-rev.clash-verge-rev")
         .join("clash-verge.yaml");
     Some(verge)
-}
-
-pub fn start_clash_mi(config: &Config) -> bool {
-    if require_claude_stopped(config).is_err() {
-        return false;
-    }
-    let system = process_snapshot();
-    let Some(data) = clash_mi_data_dir(&system) else {
-        return false;
-    };
-    let setting_path = data.join("setting.json");
-    let core_path = data.join("service_core_setting.json");
-    let patch_final_path = data.join("service_core_patch_final.json");
-    if !has_clash_mi_core_file(&data) && !setting_path.is_file() {
-        return false;
-    }
-    let _ = update_clash_mi_json(&setting_path, |value| {
-        value["auto_connect_after_launch"] = true.into();
-        value["auto_set_system_proxy"] = true.into();
-    });
-    for path in [&core_path, &patch_final_path] {
-        let _ = update_clash_mi_json(path, |value| {
-            value["mode"] = "global".into();
-            value["ipv6"] = false.into();
-            value["tun"]["overwrite"] = true.into();
-            value["tun"]["enable"] = true.into();
-        });
-    }
-    // Keep the persisted safe mode in sync even when the service is already
-    // running. The live controller update is applied by the repair pipeline.
-    if clash_mi_core_running() {
-        return true;
-    }
-    let running = system
-        .processes()
-        .values()
-        .find(|process| looks_like_clash_mi(process.name()))
-        .and_then(|process| {
-            process
-                .exe()
-                .map(|path| (process.pid().as_u32(), path.to_owned()))
-        });
-    let installed = installed_clash_mi_exes().into_iter().next();
-    let Some(executable) = running
-        .as_ref()
-        .map(|(_, path)| path.to_owned())
-        .or(installed)
-    else {
-        return false;
-    };
-    if let Some((pid, _)) = running {
-        let pid = pid.to_string();
-        let _ = system_command("taskkill.exe")
-            .args(["/PID", &pid, "/T"])
-            .status();
-        for _ in 0..10 {
-            if !clash_mi_gui_running() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        if clash_mi_gui_running() {
-            let _ = system_command("taskkill.exe")
-                .args(["/PID", &pid, "/T", "/F"])
-                .status();
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        if clash_mi_gui_running() {
-            return false;
-        }
-    }
-    if Command::new(executable)
-        .arg("--launch_startup")
-        .spawn()
-        .is_err()
-    {
-        return false;
-    }
-    for _ in 0..30 {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        if clash_mi_core_running() {
-            return true;
-        }
-    }
-    false
-}
-
-fn clash_mi_core_running() -> bool {
-    process_snapshot().processes().values().any(|process| {
-        process
-            .name()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .starts_with("clashmiservice")
-    })
-}
-
-fn clash_mi_gui_running() -> bool {
-    process_snapshot()
-        .processes()
-        .values()
-        .any(|process| looks_like_clash_mi(process.name()))
-}
-
-fn update_clash_mi_json(path: &Path, update: impl FnOnce(&mut serde_json::Value)) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
-    let Ok(mut value) = serde_json::from_slice(&bytes) else {
-        return false;
-    };
-    update(&mut value);
-    let Some(folder) = path.parent() else {
-        return false;
-    };
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return false;
-    };
-    crate::config::write_json(folder, name, &value).is_ok()
 }
 
 fn installed_claude_paths() -> Vec<PathBuf> {

@@ -299,17 +299,6 @@ fn copy_status(summary: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn preview_repair(app: AppHandle) -> Result<Vec<checks::RepairChange>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<Launcher>();
-        let _operation = state.begin()?;
-        checks::preview_repair(&state.folder)
-    })
-    .await
-    .map_err(|_| "修复预览任务异常退出".to_owned())?
-}
-
-#[tauri::command]
 async fn run_check(
     app: AppHandle,
     action: Action,
@@ -332,7 +321,6 @@ async fn run_check(
         let _operation = state.begin()?;
         let running = machine::is_claude_running(&Config::load(&state.folder)?);
         let action = action.when_running(running)?;
-        let automatic = action == Action::Repair;
         {
             let mut snapshot = lock(&state.snapshot)?;
             snapshot.claude_running = running;
@@ -341,8 +329,6 @@ async fn run_check(
         let result = checks::run(
             &state.folder,
             action,
-            None,
-            automatic,
             &browser_zone,
             browser_webrtc.as_deref(),
             |groups| {
@@ -438,19 +424,12 @@ fn publish(app: &AppHandle, mut snapshot: MutexGuard<'_, Snapshot>, event: &'sta
 fn monitor(app: AppHandle) {
     let mut next_risk = Instant::now();
     let mut next_environment = next_risk;
-    let mut next_timezone_retry = next_risk;
     loop {
         std::thread::sleep(Duration::from_secs(3));
         let state = app.state::<Launcher>();
         let Ok(_operation) = state.begin() else {
             continue;
         };
-        if Instant::now() >= next_timezone_retry && timezone::pending(&state.folder) {
-            if finish_timezone_recovery(&app, false) {
-                next_timezone_retry = Instant::now() + Duration::from_secs(15);
-                continue;
-            }
-        }
         let (mode, generation, verified) = match lock(&state.snapshot) {
             Ok(snapshot) => (
                 snapshot.monitor,
@@ -568,25 +547,20 @@ fn monitor(app: AppHandle) {
     }
 }
 
-fn finish_timezone_recovery(app: &AppHandle, inactive_cleanup: bool) -> bool {
+fn finish_timezone_recovery(app: &AppHandle, restore: bool) -> Result<Value, String> {
     let state = app.state::<Launcher>();
-    let (event, message) = match timezone::reconcile(&state.folder, inactive_cleanup) {
-        Ok(Recovery::None) => return false,
+    let (event, message) = match timezone::reconcile(&state.folder, restore) {
+        Ok(Recovery::None) => return Ok(lock(&state.snapshot)?.as_json()),
         Ok(Recovery::Restored) => (
             "timezone_restored",
             "已恢复 Windows 原时区，下次启动前请重新检查".to_owned(),
         ),
-        Ok(Recovery::Preserved) => (
-            "timezone_preserved",
-            "检测到时区后来被调整，已保留当前时区".to_owned(),
-        ),
+        Ok(Recovery::Preserved) => ("timezone_preserved", "已保留当前 Windows 时区".to_owned()),
         Err(error) => ("timezone_restore_error", error),
     };
-    let Ok(mut snapshot) = lock(&state.snapshot) else {
-        return false;
-    };
+    let mut snapshot = lock(&state.snapshot)?;
     let previous_status = snapshot.timezone_status.replace(event);
-    if event != "timezone_restore_error" {
+    if restore && event != "timezone_restore_error" {
         snapshot.verified = false;
         snapshot.track_client(false);
         if !snapshot.groups.is_empty() {
@@ -599,22 +573,19 @@ fn finish_timezone_recovery(app: &AppHandle, inactive_cleanup: bool) -> bool {
     }
     snapshot.message = message;
     let payload = publish(app, snapshot, event);
-    let _ = app.emit_to("main", "monitor-snapshot", payload);
+    let _ = app.emit_to("main", "monitor-snapshot", payload.clone());
     if event == "timezone_restore_error" && previous_status != Some(event) {
         notification::show("Windows 原时区恢复失败，可在面板底部重试。".into());
     }
-    true
+    Ok(payload)
 }
 
 #[tauri::command]
-async fn retry_timezone_restore(app: AppHandle) -> Result<Value, String> {
+async fn finish_timezone(app: AppHandle, restore: bool) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Launcher>();
         let _operation = state.begin()?;
-        machine::require_claude_stopped(&Config::load(&state.folder)?)?;
-        finish_timezone_recovery(&app, true);
-        let payload = lock(&state.snapshot)?.as_json();
-        Ok(payload)
+        finish_timezone_recovery(&app, restore)
     })
     .await
     .map_err(|_| "时区恢复任务异常退出".to_owned())?
@@ -702,7 +673,7 @@ async fn install_update(
             .download_dir()
             .map_err(|_| "无法定位 Windows 下载文件夹")?;
         let installer = releases::download(&app.package_info().version, &version, &folder)?;
-        prepare_update_install(&app, &state)?;
+        require_claude_stopped_for_update(&state)?;
         releases::launch_installer(&installer)?;
         app.exit(0);
         Ok(())
@@ -714,28 +685,6 @@ async fn install_update(
 fn require_claude_stopped_for_update(state: &Launcher) -> Result<(), releases::UpdateFailure> {
     machine::require_claude_stopped(&Config::load(&state.folder)?)
         .map_err(|_| "Claude 正在运行。请完全退出 Claude，再点击「重试更新」。".into())
-}
-
-fn prepare_update_install(
-    app: &AppHandle,
-    state: &Launcher,
-) -> Result<(), releases::UpdateFailure> {
-    require_claude_stopped_for_update(state)?;
-    if timezone::pending(&state.folder) {
-        finish_timezone_recovery(app, true);
-        if timezone::pending(&state.folder) {
-            return Err("请先完成原时区恢复再安装更新".into());
-        }
-    }
-    Ok(())
-}
-
-fn quit_launcher(app: &AppHandle) {
-    let state = app.state::<Launcher>();
-    if let Ok(_operation) = state.begin() {
-        finish_timezone_recovery(app, true);
-    }
-    app.exit(0);
 }
 
 fn show_main(app: &AppHandle) {
@@ -823,7 +772,6 @@ fn main() {
                 #[cfg(all(windows, feature = "signed-updates"))]
                 updates_enabled,
             });
-            finish_timezone_recovery(app.handle(), true);
             let open = MenuItem::with_id(app, "open", "打开面板", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出 Rust 版", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
@@ -833,7 +781,7 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show_main(app),
-                    "quit" => quit_launcher(app),
+                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -867,10 +815,9 @@ fn main() {
             read_monitor_history,
             export_diagnostics,
             copy_status,
-            preview_repair,
             run_check,
             set_monitor,
-            retry_timezone_restore,
+            finish_timezone,
             close_claude_for_risk,
             check_for_update,
             install_update,

@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
     pub claude_group: String,
@@ -66,6 +66,13 @@ impl Config {
     pub fn save(&self, folder: &Path) -> Result<(), String> {
         write_json(folder, "preflight.json", self).map_err(|_| "无法保存 Rust 版配置".into())
     }
+
+    pub fn save_if_unchanged(&self, folder: &Path, previous: &Self) -> Result<(), String> {
+        if &Self::load(folder)? != previous {
+            return Err("检查期间环境基准已被修改，请重新检查".into());
+        }
+        self.save(folder)
+    }
 }
 
 pub(crate) fn write_json<T: Serialize>(folder: &Path, name: &str, data: &T) -> io::Result<()> {
@@ -105,5 +112,22 @@ mod tests {
             std::fs::read(legacy.join("preflight.json")).unwrap(),
             b"legacy fixture"
         );
+    }
+
+    #[test]
+    fn a_repair_keeps_baseline_edits_made_since_the_check_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = Config::load(dir.path()).unwrap();
+        let edited = Config {
+            claude_group: "User-selected group".into(),
+            ..previous.clone()
+        };
+        edited.save(dir.path()).unwrap();
+        let repaired = Config {
+            timezone: "Eastern Standard Time".into(),
+            ..previous.clone()
+        };
+        assert!(repaired.save_if_unchanged(dir.path(), &previous).is_err());
+        assert_eq!(Config::load(dir.path()).unwrap(), edited);
     }
 }

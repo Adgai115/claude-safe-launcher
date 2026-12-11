@@ -155,9 +155,9 @@ function updateButtons() {
   const recovery = byId("timezone-recovery");
   const failure = state.timezoneStatus === "timezone_restore_error";
   recovery.textContent = failure ? "原时区恢复失败"
-    : state.timezonePending ? (state.claudeRunning ? "Claude 退出后恢复原时区" : "已保留原时区备份")
+    : state.timezonePending ? "已保留原时区备份"
     : state.timezoneStatus === "timezone_restored" ? "原时区已恢复"
-    : state.timezoneStatus === "timezone_preserved" ? "已保留手动更改的时区"
+    : state.timezoneStatus === "timezone_preserved" ? "已保留当前时区"
     : "";
   recovery.hidden = !recovery.textContent;
   recovery.classList.toggle("has-error", failure);
@@ -165,6 +165,9 @@ function updateButtons() {
   retry.hidden = !tauri || !state.timezonePending || state.claudeRunning;
   retry.disabled = state.busy;
   retry.textContent = failure ? "重试恢复" : "恢复原时区";
+  const keep = byId("keep-timezone");
+  keep.hidden = retry.hidden;
+  keep.disabled = state.busy;
   updateGroupField();
 }
 
@@ -176,6 +179,12 @@ function repairSteps(report) {
   if ([1, 3, 4].some((id) => problemIds.has(id))) {
     steps.push("先连接 VPN。若客户端提供 TUN、增强模式、全局模式或“接管系统流量”，建议开启；没有 TUN 选项也可以，关键是浏览器和 Claude API 走同一个 VPN 出口。");
   }
+  if (problemIds.has(2)) {
+    steps.push("检查并修复会用已核实出口的时区校准 Windows。出口不一致或无法确定时区时，请先核对网络，再检查一次。");
+  }
+  if (problemIds.has(10)) {
+    steps.push("检查 Claude Code 自定义接口是否为你预期的设置。检查器只会报告该设置。");
+  }
   if (problemIds.has(12)) {
     steps.push("选择 Anthropic 官方支持地区的节点，并保持节点不变。不要在检查过程中自动切换节点。");
   }
@@ -183,7 +192,7 @@ function repairSteps(report) {
     steps.push("确认 VPN 已连接且 Claude 客户端可以正常登录。单独出现 HTTP 403 只代表探测结果待核实，检查器不会把它当成已通过。");
   }
   if ([2, 3, 4].some((id) => problemIds.has(id))) {
-    steps.push("切换到 VPN 客户端完成连接并保持节点稳定；回到检查器后会自动复查并继续“检查并修复”。路由确认后，检查器才能建立或核对 VPN 接口、出口和时区基准。");
+    steps.push("在 VPN 客户端核对连接和节点。返回后会自动复查，确认后可再次点“检查并修复”。");
   }
   if (!steps.length) steps.push("查看下方未通过或待核实的检查说明，处理后重新检查。");
   steps.push("仍无法通过时，点“反馈问题”，导出脱敏诊断并手动附加到反馈中。");
@@ -209,7 +218,7 @@ function showRepairGuide(report = state.report, { automatic = false } = {}) {
 
 function armAssistedRepair(report = state.report) {
   assistedRepairPending = (report?.groups ?? []).some((group) =>
-    [1, 2, 3, 4].includes(group.id) && (group.blocksLaunch || group.earned < group.weight));
+    [1, 3, 4].includes(group.id) && (group.blocksLaunch || group.earned < group.weight));
   assistedRepairArmedAt = assistedRepairPending ? Date.now() : 0;
   return assistedRepairPending;
 }
@@ -219,8 +228,7 @@ function resumeAssistedRepair() {
   if (hasOtherOpenDialog("repair-guide-dialog")) return;
   assistedRepairPending = false;
   if (byId("repair-guide-dialog").open) byId("repair-guide-dialog").close();
-  setStatus("已返回检查器，正在自动复查并继续修复…");
-  void runCheck("repair");
+  void runCheck("check");
 }
 
 byId("launch-blocker").addEventListener("click", (event) => {
@@ -315,10 +323,9 @@ async function waitForPanelTimezone(expected) {
 async function runCheck(action) {
   if (state.busy || (action === "launch" && !canLaunch()) || (action === "learn" && state.claudeRunning)) return;
   if (action === "repair" && state.claudeRunning) action = "check";
-  const automatic = action === "repair";
   if (settingsDialog.open) settingsDialog.close();
   if (!(await confirmAction(action))) return;
-  if (action === "repair") assistedRepairPending = false;
+  assistedRepairPending = false;
   state.busy = true;
   updateButtons();
   try {
@@ -351,16 +358,13 @@ async function runCheck(action) {
       window.location.reload();
       return;
     }
-    const automaticNeedsManual = action === "repair" && automatic && (state.report?.groups ?? [])
+    const automaticNeedsManual = action === "repair" && (state.report?.groups ?? [])
       .some((group) => group.blocksLaunch || group.earned < group.weight);
-    const waitingForVpn = automaticNeedsManual ? armAssistedRepair(state.report) : false;
     if (automaticNeedsManual) {
-      if (!waitingForVpn) armAssistedRepair(state.report);
+      const waitingForVpn = armAssistedRepair(state.report);
       setStatus(waitingForVpn
-        ? "请连接 VPN；返回检查器后会自动复查并继续修复"
-        : automaticNeedsManual
-          ? "已完成可控项目自动修复，仍有项目需要手动处理"
-          : "暂无可自动修复项，请按修复方案手动处理");
+        ? "请核对 VPN；返回检查器后会自动复查"
+        : "仍有项目需要手动处理，请查看检查明细");
       showRepairGuide(state.report, { automatic: true });
     }
   } catch (error) {
@@ -381,12 +385,20 @@ byId("monitor-toggle").addEventListener("click", async () => {
   catch (error) { setStatus(String(error)); }
 });
 
-byId("retry-timezone").addEventListener("click", async () => {
-  byId("retry-timezone").disabled = true;
-  try { displaySnapshot(await tauri.core.invoke("retry_timezone_restore")); }
+async function finishTimezone(restore) {
+  if (state.busy || state.claudeRunning || !state.timezonePending) return;
+  state.busy = true;
+  updateButtons();
+  try { displaySnapshot(await tauri.core.invoke("finish_timezone", { restore })); }
   catch (error) { setStatus(String(error)); }
-  finally { byId("retry-timezone").disabled = state.busy; }
-});
+  finally {
+    state.busy = false;
+    updateButtons();
+  }
+}
+
+byId("retry-timezone").addEventListener("click", () => finishTimezone(true));
+byId("keep-timezone").addEventListener("click", () => finishTimezone(false));
 
 const historyEvents = {
   read_only_check: "只读检查",
@@ -603,7 +615,7 @@ byId("close-risk-claude").addEventListener("click", async () => {
   try {
     displaySnapshot(await tauri.core.invoke("close_claude_for_risk"));
     runtimeRiskDialog.close();
-    await runCheck("repair");
+    await runCheck("check");
   } catch (error) {
     byId("runtime-risk-error").textContent = String(error);
   } finally {
@@ -762,10 +774,8 @@ async function init() {
     displaySnapshot(snapshot);
     const timezoneRecheck = sessionStorage.getItem("panel-timezone-recheck") === "1";
     sessionStorage.removeItem("panel-timezone-recheck");
-    if (timezoneRecheck) {
+    if (timezoneRecheck || !snapshot.report?.complete) {
       void runCheck("check");
-    } else if (!snapshot.report?.complete) {
-      void runCheck("repair");
     }
   } catch (error) { setStatus(String(error)); }
 }
